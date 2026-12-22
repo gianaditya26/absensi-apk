@@ -1,11 +1,24 @@
+
 name: Buat APK
 
 on:
   workflow_dispatch:
+    inputs:
+      data_siswa:
+        description: "Data siswa di dalam APK"
+        type: choice
+        default: kosong
+        options:
+          - kosong
+          - isi
+
+permissions:
+  contents: write
 
 jobs:
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -22,38 +35,121 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Siapkan proyek
+      - name: Salin aplikasi
         shell: bash
         run: |
           set -e
 
-          mkdir -p www
+          shopt -s nullglob
+          files=(absen-bento-foto*.html)
 
-          HTML_FILE=$(find . -maxdepth 1 -name 'absen-bento-foto*.html' -print -quit)
-
-          if [ -z "$HTML_FILE" ]; then
+          if [ ${#files[@]} -eq 0 ]; then
             echo "ERROR: File HTML aplikasi tidak ditemukan!"
             exit 1
           fi
 
-          cp "$HTML_FILE" www/index.html
+          mkdir -p www
+          cp "${files[0]}" www/index.html
+
+          echo "Aplikasi berhasil disalin: ${files[0]}"
+
+      - name: Kosongkan data siswa
+        if: ${{ inputs.data_siswa != 'isi' }}
+        run: |
+          cat > kosong.py <<'PY'
+          import re
+
+          f = 'www/index.html'
+
+          with open(f, encoding='utf-8') as file:
+              h = file.read()
+
+          h, n = re.subn(
+              r'const\s+initialSiswaData\s*=\s*\[.*?\]\s*;',
+              'const initialSiswaData = [];',
+              h,
+              count=1,
+              flags=re.S
+          )
+
+          if n != 1:
+              raise SystemExit(
+                  "ERROR: Deklarasi initialSiswaData tidak ditemukan!"
+              )
+
+          with open(f, 'w', encoding='utf-8') as file:
+              file.write(h)
+
+          print("Data siswa berhasil dikosongkan!")
+          PY
+
+          python3 kosong.py
+
+      - name: Siapkan proyek Android
+        run: |
+          set -e
 
           npm init -y
 
-          npm install @capacitor/core@7 @capacitor/android@7 @capacitor/filesystem@7 @capacitor/share@7 @capacitor/browser@7 @capacitor/geolocation@7
+          npm install \
+            @capacitor/core@7 \
+            @capacitor/android@7 \
+            @capacitor/filesystem@7 \
+            @capacitor/share@7 \
+            @capacitor/browser@7 \
+            @capacitor/geolocation@7
 
           npm install -D @capacitor/cli@7
 
-          npx cap init "Absensi Madani" id.sch.mtsmadani.absensi --web-dir www
+          npx cap init "Absensi Madani" \
+            id.sch.mtsmadani.absensi \
+            --web-dir www
 
           npx cap add android
+
+          npx cap sync android
+
+      - name: Izin lokasi
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          import os
+
+          f = 'android/app/src/main/AndroidManifest.xml'
+
+          with open(f, encoding='utf-8') as file:
+              content = file.read()
+
+          permissions = [
+              'android.permission.ACCESS_FINE_LOCATION',
+              'android.permission.ACCESS_COARSE_LOCATION'
+          ]
+
+          for permission in permissions:
+              if permission not in content:
+                  line = (
+                      f'    <uses-permission '
+                      f'android:name="{permission}" />\n'
+                  )
+                  content = content.replace(
+                      '</manifest>',
+                      line + '</manifest>'
+                  )
+
+          with open(f, 'w', encoding='utf-8') as file:
+              file.write(content)
+
+          print("Izin lokasi berhasil didaftarkan!")
+          PY
 
       - name: Pasang logo
         shell: bash
         run: |
           set -e
 
-          python3 -m pip install pillow
+          python3 -m venv .venv
+          .venv/bin/pip install pillow
 
           cat > logo.py <<'PY'
           import re
@@ -73,7 +169,9 @@ jobs:
           )
 
           if not tag:
-              raise SystemExit("ERROR: Elemen id=logoApp tidak ditemukan!")
+              raise SystemExit(
+                  "ERROR: Elemen logoApp tidak ditemukan!"
+              )
 
           data = re.search(
               r'data:image/[^;]+;base64,([^"\']+)',
@@ -82,13 +180,15 @@ jobs:
           )
 
           if not data:
-              raise SystemExit("ERROR: Logo bukan gambar Base64!")
+              raise SystemExit(
+                  "ERROR: Gambar logo Base64 tidak ditemukan!"
+              )
 
           try:
               raw = base64.b64decode(data.group(1).strip())
               im = Image.open(io.BytesIO(raw)).convert('RGBA')
           except Exception as e:
-              raise SystemExit(f"ERROR: Gagal membaca logo: {e}")
+              raise SystemExit(f"ERROR membaca logo: {e}")
 
           res = 'android/app/src/main/res'
 
@@ -106,7 +206,10 @@ jobs:
           }
 
           for density, size in sizes.items():
-              folder = os.path.join(res, f'mipmap-{density}')
+              folder = os.path.join(
+                  res, f'mipmap-{density}'
+              )
+
               os.makedirs(folder, exist_ok=True)
 
               icon = im.resize(
@@ -114,15 +217,20 @@ jobs:
                   Image.Resampling.LANCZOS
               )
 
-              for name in ('ic_launcher', 'ic_launcher_round'):
+              for name in (
+                  'ic_launcher',
+                  'ic_launcher_round'
+              ):
                   icon.save(
-                      os.path.join(folder, f'{name}.png')
+                      os.path.join(
+                          folder, f'{name}.png'
+                      )
                   )
 
           print("LOGO BERHASIL DIPASANG!")
           PY
 
-          python3 logo.py
+          .venv/bin/python logo.py
 
       - name: Bangun APK
         run: |
@@ -131,9 +239,19 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Beri nama APK
+        run: |
+          set -e
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            Absensi-Madani.apk
+
+      - name: Terbitkan di Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: absensi-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          tag_name: v${{ github.run_number }}
+          name: Absensi Madani v${{ github.run_number }}
+          files: Absensi-Madani.apk
+          make_latest: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
